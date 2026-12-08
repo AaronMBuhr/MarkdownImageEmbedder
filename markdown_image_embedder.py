@@ -19,6 +19,7 @@ import string
 import glob  # Added for wildcard expansion
 import shutil # Added for backup functionality
 import warnings  # Added for warning capture
+from xml.etree import ElementTree
 from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
@@ -424,6 +425,24 @@ def get_mime_type(url: str) -> str:
     if mime_type and mime_type.startswith('image/'):
         return mime_type
     return "image/jpeg"
+
+def get_embedded_mime_type(data: bytes) -> Optional[str]:
+    """Identify the final image format from its bytes, independent of the source URL."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return Image.MIME.get(image.format)
+    except OSError:
+        # Pillow does not read SVGs, which the small-image bypass can preserve.
+        pass
+
+    try:
+        root = ElementTree.fromstring(data)
+    except (ElementTree.ParseError, LookupError):
+        return None
+    if root.tag in ('svg', '{http://www.w3.org/2000/svg}svg'):
+        return 'image/svg+xml'
+    return None
+
 
 def is_video_file(data: bytes) -> bool:
     """
@@ -851,12 +870,6 @@ def embed_image_data(match: ImageMatch, options: CommandLineOptions, stats: dict
         stats["non_embedded_resources"].add(url)
         return None
 
-    mime_type = get_mime_type(url)
-    if not mime_type:
-        logger.debug(f"Unsupported file type: {url}")
-        stats["non_embedded_resources"].add(url)
-        return None
-
     compressed_data, jpeg_quality, original_size, compressed_size = compress_to_jpeg(
         image_data,
         options.quality_scale,
@@ -866,6 +879,13 @@ def embed_image_data(match: ImageMatch, options: CommandLineOptions, stats: dict
     )
     if not compressed_data:
         logger.debug(f"Image compression failed: {url}")
+        stats["non_embedded_resources"].add(url)
+        return None
+
+    # Compression can produce JPEG bytes or preserve a small original image.
+    mime_type = get_embedded_mime_type(compressed_data)
+    if not mime_type:
+        logger.warning(f"Cannot identify embedded image format: {url}")
         stats["non_embedded_resources"].add(url)
         return None
 
@@ -1027,15 +1047,15 @@ def process_image_match(match: ImageMatch, options: CommandLineOptions, stats: d
         stats["non_embedded_resources"].add(url)
         return match.original_text
 
-    mime_type = get_mime_type(url)
-    if not mime_type:
-        logger.debug(f"Unsupported file type: {url}")
-        stats["non_embedded_resources"].add(url)
-        return match.original_text
-
     compressed_data, jpeg_quality, original_size, compressed_size = compress_to_jpeg(image_data, options.quality_scale, url, options.max_width, options.max_height)
     if not compressed_data:
         logger.debug(f"Image compression failed: {url}")
+        stats["non_embedded_resources"].add(url)
+        return match.original_text
+
+    mime_type = get_embedded_mime_type(compressed_data)
+    if not mime_type:
+        logger.warning(f"Cannot identify embedded image format: {url}")
         stats["non_embedded_resources"].add(url)
         return match.original_text
 

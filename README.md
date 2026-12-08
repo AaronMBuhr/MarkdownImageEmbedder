@@ -94,6 +94,10 @@ Inline images and reference definitions support both bare URLs and angle-wrapped
 
 The angle brackets are Markdown syntax, not part of the path or URL. The parser also handles balanced or escaped parentheses, optional single-line titles, and Markdown character references such as `&amp;`. Character references are decoded once; percent-encoded URL characters remain encoded. Existing embedded image data URLs are preserved, and Obsidian paths retain their separate syntax.
 
+## Embedded image formats
+
+Data URL format labels are detected from the final image bytes. Images converted to JPEG use `image/jpeg`; small images kept without conversion retain their actual format, including SVG. The source filename or URL extension does not determine the embedded format label. Content whose image format cannot be identified is left unembedded and reported.
+
 ### Tests
 
 Install pytest in the development environment and run from the repository root:
@@ -102,7 +106,7 @@ Install pytest in the development environment and run from the repository root:
 python -m pytest -q
 ```
 
-The tests cover destination parsing, the TechSpot image-reference regression, repeated image references, failed downloads, and backup behavior. Remote downloads are mocked in the automated suite; the CLI backup test uses a real local image.
+The tests cover destination parsing, the TechSpot image-reference regression, repeated image references, failed downloads, backup behavior, and format labels for converted and unchanged images. Remote downloads and the optional SVG renderer are mocked in the automated suite; raster image encoding and the CLI backup test use real images.
 
 ## Why use Markdown Image Embedder?
 
