@@ -8,11 +8,14 @@ This is a standalone script version that doesn't rely on package imports.
 import argparse
 import base64
 import io
+import html
+from html.entities import html5 as html5_entities
 import logging
 import mimetypes
 import os
 import re
 import sys
+import string
 import glob  # Added for wildcard expansion
 import shutil # Added for backup functionality
 import warnings  # Added for warning capture
@@ -573,6 +576,85 @@ def download_image(url: str) -> Optional[bytes]:
         logger.error(f"Unexpected error downloading {url}: {str(e)}")
         return None
 
+def decode_markdown_destination(destination: str) -> str:
+    """Decode Markdown punctuation escapes and complete character references once."""
+    token_pattern = re.compile(
+        r'\\(?P<escaped>[' + re.escape(string.punctuation) + r'])'
+        r'|&(?P<entity>#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});'
+    )
+
+    def decode_token(match: re.Match) -> str:
+        escaped = match.group('escaped')
+        if escaped is not None:
+            return escaped
+        entity = match.group('entity')
+        if entity.startswith('#') or entity + ';' in html5_entities:
+            return html.unescape(match.group(0))
+        return match.group(0)
+
+    # One substitution pass preserves literal "&amp;" written as "\&amp;"
+    # or "&amp;amp;". Percent-encoded URL characters must remain encoded.
+    return token_pattern.sub(decode_token, destination)
+
+
+def parse_markdown_destination(text: str, position: int = 0) -> Optional[Tuple[str, int]]:
+    """Read a link destination, returning its decoded value and exclusive end offset."""
+    while position < len(text) and text[position] in ' \t':
+        position += 1
+    if position >= len(text):
+        return None
+
+    bracketed = text[position] == '<'
+    if bracketed:
+        position += 1
+    start = position
+    depth = 0
+    while position < len(text):
+        character = text[position]
+        if character == '\\' and position + 1 < len(text) and text[position + 1] in string.punctuation:
+            position += 2
+            continue
+        if bracketed:
+            if character == '>':
+                return decode_markdown_destination(text[start:position]), position + 1
+            if character in '<\r\n':
+                return None
+        else:
+            if ord(character) <= 32:
+                break
+            if character == '(':
+                depth += 1
+            elif character == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+        position += 1
+
+    if bracketed or depth != 0 or position == start:
+        return None
+    return decode_markdown_destination(text[start:position]), position
+
+
+def parse_markdown_title(text: str, position: int) -> Optional[int]:
+    """Read an optional single-line link title and return its exclusive end offset."""
+    if position >= len(text) or text[position] not in '\"\'(':
+        return None
+    opening = text[position]
+    closing = ')' if opening == '(' else opening
+    position += 1
+    while position < len(text):
+        character = text[position]
+        if character == '\\' and position + 1 < len(text) and text[position + 1] in string.punctuation:
+            position += 2
+            continue
+        if character == closing:
+            return position + 1
+        if character in '\r\n' or (opening == '(' and character == '('):
+            return None
+        position += 1
+    return None
+
+
 def find_image_links(markdown: str) -> List[ImageMatch]:
     """
     Find all image links in the markdown.
@@ -601,28 +683,59 @@ def find_image_links(markdown: str) -> List[ImageMatch]:
             style="obsidian",
         ))
 
-    # --- Collect reference definitions: [id]: url ---
+    # --- Collect reference definitions: [id]: url or [id]: <url> ---
     ref_defs: dict[str, str] = {}
-    ref_def_pattern = re.compile(r'^\[(?P<id>[^\]]+)\]:\s+(?P<url>\S+)', re.MULTILINE)
+    ref_def_pattern = re.compile(
+        r'^ {0,3}\[(?P<id>[^\]\r\n]+)\]:[ \t]*(?:\r?\n[ \t]*)?'
+        r'(?P<destination>[^\r\n]*)', re.MULTILINE
+    )
     for m in ref_def_pattern.finditer(markdown):
         ref_id = m.group("id")
-        ref_url = m.group("url").strip()
+        destination = m.group("destination")
+        parsed = parse_markdown_destination(destination)
+        if parsed is None:
+            continue
+        ref_url, end = parsed
+        remainder = destination[end:]
+        if remainder.strip():
+            # A title must be separated from the destination by whitespace.
+            if not remainder.startswith((' ', '\t')):
+                continue
+            title_start = end + len(remainder) - len(remainder.lstrip(' \t'))
+            title_end = parse_markdown_title(destination, title_start)
+            if title_end is None or destination[title_end:].strip():
+                continue
         if ref_id and ref_url:
-            ref_defs[ref_id] = ref_url
+            ref_defs.setdefault(ref_id, ref_url)
 
     # --- Standard inline images: ![alt](url) ---
     # This intentionally does NOT cross line boundaries, which avoids
     # accidentally treating complex constructs like:
     #   [![][img-ref] **Text**](https://example.com/article)
     # as a giant image whose "url" is the article page.
-    inline_pattern = re.compile(r'!\[(?P<alt>[^\]]*)\]\((?P<url>[^)\n]+)\)')
+    inline_pattern = re.compile(r'!\[(?P<alt>[^\]\r\n]*)\]\(')
     for m in inline_pattern.finditer(markdown):
-        url = m.group("url").strip()
-        if url.startswith("data:image"):
+        parsed = parse_markdown_destination(markdown, m.end())
+        if parsed is None:
+            continue
+        url, end = parsed
+        destination_end = end
+        while end < len(markdown) and markdown[end] in ' \t':
+            end += 1
+        if end > destination_end and end < len(markdown) and markdown[end] in '\"\'(':
+            title_end = parse_markdown_title(markdown, end)
+            if title_end is None:
+                continue
+            end = title_end
+            while end < len(markdown) and markdown[end] in ' \t':
+                end += 1
+        if end >= len(markdown) or markdown[end] != ')':
+            continue
+        if not url or is_embedded_image(url):
             continue  # already embedded
         alt_text = m.group("alt")
         position = m.start()
-        match_text = m.group(0)
+        match_text = markdown[position:end + 1]
         matches.append(ImageMatch(
             match_text,
             alt_text,
@@ -641,7 +754,7 @@ def find_image_links(markdown: str) -> List[ImageMatch]:
         if not url:
             continue  # unresolved reference, skip
         url = url.strip()
-        if url.startswith("data:image"):
+        if is_embedded_image(url):
             continue  # already embedded
         alt_text = m.group("alt")
         position = m.start()
@@ -672,8 +785,10 @@ def embed_image_data(match: ImageMatch, options: CommandLineOptions, stats: dict
 
     logger.debug(f"Processing image for embedding: {url}")
 
-    # Strip any dimension suffix after an unescaped pipe
-    url, _ = split_on_unescaped_pipe(url)
+    # Pipe suffixes describe dimensions in Obsidian paths. In ordinary Markdown
+    # destinations a pipe can be part of the actual URL or query string.
+    if match.style == "obsidian":
+        url, _ = split_on_unescaped_pipe(url)
     url = url.strip()
 
     if is_embedded_image(url):
@@ -852,7 +967,8 @@ def process_image_match(match: ImageMatch, options: CommandLineOptions, stats: d
 
     logger.debug(f"Processing image: {url}")
 
-    url, _ = split_on_unescaped_pipe(url)
+    if match.style == "obsidian":
+        url, _ = split_on_unescaped_pipe(url)
     url = url.strip()
 
     if is_embedded_image(url):

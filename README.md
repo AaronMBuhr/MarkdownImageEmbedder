@@ -7,7 +7,7 @@ A utility that embeds external images in Markdown files as base64-encoded data U
 - Converts both local and remote images in Markdown to base64-encoded data URLs
 - Automatically compresses images to reduce file size
 - Intelligent quality adjustment based on image size
-- Supports both standard Markdown image syntax `![alt](url)` and Obsidian-style `![[image.jpg]]`
+- Supports inline Markdown images `![alt](url)`, reference images `![alt][id]`, and Obsidian-style `![[image.jpg]]`
 - Makes remote images clickable, linking to their original URLs
 - Configurable compression quality
 - Supports various image formats (JPG, PNG, GIF, etc.)
@@ -80,6 +80,29 @@ python markdown_image_embedder.py -i notes.md -o notes_embedded.md -y
 | `--path` | `-p` | "" | Base path for resolving relative file paths |
 | `--debug` | `-d` | False | Enable debug logging level |
 | `--verbose` | `-v` | False | Enable verbose logging level |
+
+## Markdown image destinations
+
+Inline images and reference definitions support both bare URLs and angle-wrapped destinations:
+
+```markdown
+![Photo](<https://example.com/photo.webp?a=1&amp;b=2>)
+![Photo][photo]
+
+[photo]: <images/my photo.png> "Optional title"
+```
+
+The angle brackets are Markdown syntax, not part of the path or URL. The parser also handles balanced or escaped parentheses, optional single-line titles, and Markdown character references such as `&amp;`. Character references are decoded once; percent-encoded URL characters remain encoded. Existing embedded image data URLs are preserved, and Obsidian paths retain their separate syntax.
+
+### Tests
+
+Install pytest in the development environment and run from the repository root:
+
+```shell
+python -m pytest -q
+```
+
+The tests cover destination parsing, the TechSpot image-reference regression, repeated image references, failed downloads, and backup behavior. Remote downloads are mocked in the automated suite; the CLI backup test uses a real local image.
 
 ## Why use Markdown Image Embedder?
 
